@@ -1,0 +1,17 @@
+# R session files
+.RData
+.Rhistory
+.Rproj.user/
+*.Rproj
+
+# Knitted output
+*.html
+*_files/
+*_cache/
+
+# Raw source exports (not redistributed; see README)
+data/raw/
+
+# OS files
+.DS_Store
+Thumbs.db

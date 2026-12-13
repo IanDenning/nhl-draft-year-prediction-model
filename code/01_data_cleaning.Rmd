@@ -1,0 +1,176 @@
+---
+title: "01 - Data Cleaning"
+author: "Ian Denning"
+date: "2026-11-20"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r packages, message=FALSE}
+library(tidyverse)
+```
+
+# 1. Load Raw Data
+
+**Purpose:** Read the two raw source files.
+
+- **Puck Pipeline:** draft-year stats. A player has one row per league he played in that season.
+- **Hockey Reference:** draft position and NHL career stats, one row per pick.
+- Change the file names below if yours are saved differently.
+
+```{r load-raw, message=FALSE}
+pp_raw <- read_csv("../data/raw/Draft_Year_Prospect_Data.csv")
+hr_raw <- read_csv("../data/raw/NHL_Draft_Selection_NHL_Stats.csv")
+```
+
+# 2. Clean Puck Pipeline (Draft-Year Stats)
+
+**Purpose:** Get exactly one row per drafted player, with a numeric pick so it can be joined.
+
+- **Keep only 2014–2023.** The file also has 2025 prospects, who are listed with pick "-" because they were undrafted when the data was collected.
+- **Convert `pick` and `round` from text to numbers.** The "-" values forced R to read these columns as text.
+- **One league per player:** players who split their draft year across leagues have multiple rows, so keep the league where they played the **most games**.
+- **Convert height** from text like `6'1"` to total inches.
+
+```{r clean-pp}
+pp <- pp_raw |>
+  mutate(pick  = suppressWarnings(as.integer(pick)),
+         round = suppressWarnings(as.integer(round))) |>
+  filter(!is.na(pick), draft_year <= 2023) |>
+  group_by(draft_year, pick) |>
+  slice_max(draft_year_gp, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  mutate(height_inches = as.integer(str_extract(height, "^\\d+")) * 12 +
+                         as.integer(str_extract(height, "(?<=')\\d+")))
+
+nrow(pp)   # expect 1,490
+```
+
+# 3. Clean Hockey Reference (NHL Stats)
+
+**Purpose:** Prepare the NHL career data for joining.
+
+- **Fix a data error:** Fabian Zetterlund (2017) is listed as pick 3, but he was pick 63. Pick 3 was Miro Heiskanen.
+- **Remove goalies.** This project is skaters only.
+- **Players with no NHL games show as NA**, so recode them to 0 games.
+- Only the columns needed downstream are kept. The player name is kept as `player_hr` so it can be compared with Puck Pipeline's spelling after the join.
+
+```{r clean-hr}
+hr <- hr_raw |>
+  mutate(pick = as.integer(pick),
+         pick = if_else(player == "Fabian Zetterlund" & draft_year == 2017, 63L, pick)) |>
+  filter(position != "G") |>
+  transmute(draft_year, pick,
+            player_hr        = player,
+            NHL_games_played = replace_na(NHL_games_played, 0),
+            nhl_total_points = replace_na(nhl_total_points, 0),
+            point_share)
+
+nrow(hr)   # expect 1,949 skaters
+```
+
+# 4. Join on Draft Year + Pick
+
+**Purpose:** Merge the two sources. This is the fix.
+
+- The old version joined on **player name**, which silently dropped players whose names were spelled differently across sources ("Samuel Bennett" vs. "Sam Bennett").
+- Each draft year + pick combination belongs to exactly one player, so joining on those two columns matches every player regardless of spelling.
+- The name check afterward lists every row where the two sources spell the name differently, so you can confirm they're the same person. Expect **26 rows**, all transliterations of Russian or Scandinavian names.
+
+```{r join}
+joined <- inner_join(hr, pp, by = c("draft_year", "pick"))
+
+nrow(joined)   # expect 1,490
+
+# Name check: rows where the sources spell the name differently
+joined |>
+  filter(player != player_hr) |>
+  select(draft_year, pick, player_pp = player, player_hr) |>
+  print(n = 40)
+```
+
+# 5. Build the Logistic Dataset (All Drafted Skaters)
+
+**Purpose:** Create the Model 2 dataset.
+
+- **Recode 9 leagues to 4 groups:** CHL, NCAA/NTDP, NA Tier 2 and Europe, the same mapping as before.
+- **Outcome:** `reached_nhl` = 1 if the player has 50+ NHL games, otherwise 0.
+- Columns match the old `data_clean_logistic.csv`, so all downstream code still works.
+
+```{r build-logistic}
+logistic <- joined |>
+  mutate(
+    league_group = case_when(
+      draft_league_cat == "NA_Tier_1"                              ~ "CHL",
+      draft_league_cat %in% c("NCAA", "USA_NTDP")                  ~ "NCAA_NTDP",
+      draft_league_cat %in% c("NA_Tier_2", "US_High_School")       ~ "NA_Tier2",
+      draft_league_cat %in% c("Sweden", "Finland", "Russia",
+                              "Non_Nordic_Europe")                 ~ "Europe"
+    ),
+    reached_nhl = as.integer(NHL_games_played >= 50)
+  ) |>
+  select(player, draft_year, round, pick, position, height_inches, weight, shot,
+         league_group, draft_year_gp, draft_year_ppg, reached_nhl) |>
+  arrange(player)
+
+# Checks
+nrow(logistic)                   # expect 1,490
+sum(is.na(logistic$league_group)) # expect 0
+table(logistic$reached_nhl)       # expect 1,030 no / 460 yes
+table(logistic$league_group)      # expect CHL 636, Europe 440, NA_Tier2 270, NCAA_NTDP 144
+table(logistic$position)          # expect D 552, F 938
+```
+
+# 6. Build the Linear Dataset (50+ NHL Games)
+
+**Purpose:** Create the Model 1 dataset.
+
+- Keeps only players with **50+ NHL games**, so career PPG is based on a meaningful sample.
+- **Outcome:** `nhl_ppg_clean` = career NHL points ÷ career NHL games.
+- Keeps `point_share` from Hockey Reference, as in the old file.
+
+```{r build-linear}
+linear <- joined |>
+  filter(NHL_games_played >= 50) |>
+  mutate(
+    league_group = case_when(
+      draft_league_cat == "NA_Tier_1"                              ~ "CHL",
+      draft_league_cat %in% c("NCAA", "USA_NTDP")                  ~ "NCAA_NTDP",
+      draft_league_cat %in% c("NA_Tier_2", "US_High_School")       ~ "NA_Tier2",
+      draft_league_cat %in% c("Sweden", "Finland", "Russia",
+                              "Non_Nordic_Europe")                 ~ "Europe"
+    ),
+    nhl_ppg_clean = nhl_total_points / NHL_games_played
+  ) |>
+  select(player, draft_year, round, pick, position, height_inches, weight, shot,
+         league_group, draft_year_gp, draft_year_ppg, NHL_games_played,
+         nhl_total_points, nhl_ppg_clean, point_share) |>
+  arrange(player)
+
+nrow(linear)   # expect 460
+```
+
+# 7. Coverage Check and Save
+
+**Purpose:** Measure how representative the new sample is, then save the clean files.
+
+- Compares the sample with **every skater drafted** (from Hockey Reference), round by round.
+- Saves as **`_v2`** files so the old ones aren't overwritten.
+
+```{r coverage-save}
+coverage <- hr |>
+  left_join(pp |> select(draft_year, pick, round_pp = round), by = c("draft_year", "pick")) |>
+  left_join(hr_raw |> filter(position != "G") |>
+              mutate(pick = as.integer(pick)) |>
+              select(draft_year, pick, round), by = c("draft_year", "pick")) |>
+  group_by(round) |>
+  summarise(drafted = n(), in_sample = sum(!is.na(round_pp)),
+            coverage = round(in_sample / drafted, 2))
+coverage
+
+write_csv(logistic, "../data/clean/data_clean_logistic_v2.csv")
+write_csv(linear,   "../data/clean/data_clean_linear_v2.csv")
+```

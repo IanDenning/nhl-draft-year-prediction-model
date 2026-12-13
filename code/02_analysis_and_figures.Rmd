@@ -1,0 +1,414 @@
+---
+title: "02 - Analysis and Figures"
+author: "Ian Denning"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r packages, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(flextable)
+library(broom)
+library(car)
+```
+
+# 1. Load and Prepare Data
+
+**Purpose:** Read in both cleaned datasets and set up the variables used in the models.
+
+- `data_clean_linear` = 460 players with 50+ NHL games (Model 1)
+- `data_clean_logistic` = all 1,490 drafted skaters (Model 2)
+- League group and position are converted to factors so R uses **CHL** and **Forward** as the reference groups.
+- `years_since_2014` (0 = 2014 class, 9 = 2023 class) controls for recent draft classes having had less time to reach 50 NHL games.
+
+```{r load-data, message=FALSE}
+data_clean_linear   <- read_csv("../data/clean/data_clean_linear_v2.csv")
+data_clean_logistic <- read_csv("../data/clean/data_clean_logistic_v2.csv")
+
+lin <- data_clean_linear |>
+  mutate(league_group = factor(league_group, levels = c("CHL", "NCAA_NTDP", "NA_Tier2", "Europe")),
+         position     = factor(position, levels = c("F", "D")))
+
+logi <- data_clean_logistic |>
+  mutate(league_group     = factor(league_group, levels = c("CHL", "NCAA_NTDP", "NA_Tier2", "Europe")),
+         position         = factor(position, levels = c("F", "D")),
+         years_since_2014 = draft_year - 2014)
+```
+
+# 2. Table 1: Descriptive Statistics (Data Slide)
+
+**Purpose:** Univariate summary of every variable used in the models.
+
+- **Numeric variables** (draft-year PPG, career NHL PPG, draft round): N, mean (SD), median [min–max]
+- **Categorical variables** (reached NHL, league group, position): counts and percentages
+- **Output:** `Table1_Descriptives.png`
+
+```{r table1}
+num_row <- function(x, name, desc, d = 2) {
+  f <- function(v) formatC(v, format = "f", digits = d)
+  tibble(
+    Variable    = name,
+    Description = desc,
+    N           = format(sum(!is.na(x)), big.mark = ","),
+    `Mean (SD) / n (%)` = paste0(f(mean(x, na.rm = TRUE)), " (", f(sd(x, na.rm = TRUE)), ")"),
+    `Median [Min-Max]`  = paste0(f(median(x, na.rm = TRUE)), " [",
+                                 f(min(x, na.rm = TRUE)), "\u2013", f(max(x, na.rm = TRUE)), "]")
+  )
+}
+
+cat_rows <- function(x, name, levels, labels = levels) {
+  x   <- factor(x, levels = levels)
+  cnt <- as.vector(table(x))
+  pct <- 100 * cnt / sum(cnt)
+  tibble(
+    Variable    = c(name, rep("", length(levels) - 1)),
+    Description = labels,
+    N           = c(format(sum(cnt), big.mark = ","), rep("", length(levels) - 1)),
+    `Mean (SD) / n (%)` = paste0(format(cnt, big.mark = ","), " (", sprintf("%.1f", pct), "%)"),
+    `Median [Min-Max]`  = ""
+  )
+}
+
+table1 <- bind_rows(
+  num_row(data_clean_logistic$draft_year_ppg, "Draft-Year PPG",
+          "Points per game in draft season (predictor)"),
+  num_row(data_clean_linear$nhl_ppg_clean,   "Career NHL PPG",
+          "Career NHL points per game (Model 1 outcome)"),
+  num_row(data_clean_logistic$round,         "Draft Round",
+          "Round selected, 1\u20137", d = 1),
+  cat_rows(data_clean_logistic$reached_nhl,  "Reached NHL",
+           levels = c(1, 0), labels = c("Yes: 50+ NHL games (Model 2 outcome)", "No")),
+  cat_rows(data_clean_logistic$league_group, "League Group",
+           levels = c("CHL", "NCAA_NTDP", "NA_Tier2", "Europe"),
+           labels = c("CHL (reference)", "NCAA / NTDP", "NA Tier 2", "Europe")),
+  cat_rows(data_clean_logistic$position,     "Position",
+           levels = c("F", "D"), labels = c("Forward (reference)", "Defense"))
+)
+
+ft <- flextable(table1) |>
+  set_header_labels(`Median [Min-Max]` = "Median [Min\u2013Max]") |>
+  theme_booktabs() |>
+  bold(part = "header") |>
+  bold(j = "Variable") |>
+  align(j = 3:5, align = "center", part = "all") |>
+  fontsize(size = 11, part = "all") |>
+  add_footer_lines(
+    sprintf("Career NHL PPG uses players with 50+ NHL games (n = %d); all other rows use all drafted skaters (n = %s).",
+            nrow(data_clean_linear), format(nrow(data_clean_logistic), big.mark = ","))
+  ) |>
+  fontsize(size = 9, part = "footer") |>
+  autofit()
+
+ft
+save_as_image(ft, path = "../figures/Table1_Descriptives.png", res = 300)
+```
+
+# 3. Fit the Models
+
+**Purpose:** Fit both regression models.
+
+- **Model 1 (linear):** career NHL PPG ~ draft-year PPG × league + position + round
+- **Model 2 (logistic):** reached 50+ NHL games ~ draft-year PPG × league + position + round + years since 2014
+- In both, the **draft-year PPG × league interaction** lets the effect of draft-year scoring differ by league.
+
+```{r fit-models}
+m1 <- lm(nhl_ppg_clean ~ draft_year_ppg * league_group + position + round,
+         data = lin)
+
+m2 <- glm(reached_nhl ~ draft_year_ppg * league_group + position + round + years_since_2014,
+          family = binomial, data = logi)
+```
+
+# 4. Interaction Tests
+
+**Purpose:** Test whether the interaction as a whole improves each model.
+
+- Each model is compared with the same model **without** the interaction.
+- **Model 1:** partial F-test. **Model 2:** chi-square test.
+- A significant p-value means the effect of draft-year scoring differs by league.
+
+```{r interaction-tests}
+m1_main <- lm(nhl_ppg_clean ~ draft_year_ppg + league_group + position + round,
+              data = lin)
+anova(m1_main, m1)
+
+m2_main <- glm(reached_nhl ~ draft_year_ppg + league_group + position + round + years_since_2014,
+               family = binomial, data = logi)
+anova(m2_main, m2, test = "Chisq")
+```
+
+# 5. Assumption Checks: Model 1 (Linear)
+
+**Purpose:** Check the linear regression assumptions for the Methods slide.
+
+| Assumption | How it's checked |
+|---|---|
+| Independence | Design: each player appears once |
+| Linearity | Residuals vs. fitted plot: no curve |
+| Homoscedasticity | Residuals vs. fitted plot: even spread |
+| Normality of residuals | Q-Q plot: points near the line |
+| Multicollinearity | VIF (main effects only; interaction terms inflate VIF by design) |
+
+```{r assumptions-m1}
+plot(m1, which = 1)   # Linearity + homoscedasticity
+plot(m1, which = 2)   # Normality of residuals
+
+vif(m1_main)          # Multicollinearity (use last column for league_group, which has 3 df)
+```
+
+# 6. Assumption Checks: Model 2 (Logistic)
+
+**Purpose:** Check the logistic regression assumptions for the Methods slide.
+
+| Assumption | How it's checked |
+|---|---|
+| Appropriate outcome | Outcome is binary (0/1) |
+| Independence | Design: each player appears once |
+| Sample size | At least 10 "yes" outcomes per model term |
+| Linearity of the logit | Binned residual plot: points inside the bands, no pattern |
+| Multicollinearity | VIF |
+| Influential outliers | Cook's distance: no values near 1 |
+
+```{r assumptions-m2}
+table(logi$reached_nhl)                          # Binary outcome + events
+sum(logi$reached_nhl) / (length(coef(m2)) - 1)   # Events per term
+
+arm::binnedplot(logi$draft_year_ppg, resid(m2, type = "response"),
+                xlab = "Draft-year PPG", main = "Linearity of the logit")
+
+vif(m2_main)                                     # Multicollinearity
+
+plot(m2, which = 4)                              # Cook's distance
+```
+
+# 7. Table 2: Model 1 Results (Model 1 Slide)
+
+**Purpose:** Formatted results table for the linear model.
+
+- **b** = change in career NHL PPG for a one-unit increase in the predictor
+- **β** = standardized coefficient, used to compare predictors' relative strength (choice element)
+- **Draft-year PPG** row = the slope for **CHL** players. Interaction rows = how much each league's slope differs from the CHL's.
+- Footer reports n, R², adjusted R² and the overall F-test.
+- **Output:** `Table2_Model1.png`
+
+```{r table2}
+lin_z <- lin |>
+  mutate(z_y     = as.numeric(scale(nhl_ppg_clean)),
+         z_ppg   = as.numeric(scale(draft_year_ppg)),
+         z_round = as.numeric(scale(round)))
+
+m1_std <- lm(z_y ~ z_ppg * league_group + position + z_round, data = lin_z)
+
+labels <- c("Intercept", "Draft-year PPG", "League: NCAA/NTDP", "League: NA Tier 2",
+            "League: Europe", "Position: Defense", "Draft round",
+            "PPG \u00d7 NCAA/NTDP", "PPG \u00d7 NA Tier 2", "PPG \u00d7 Europe")
+
+fmt_p <- function(p) ifelse(p < .001, "<.001", sub("^0", "", sprintf("%.3f", p)))
+
+t2 <- tidy(m1) |>
+  mutate(Predictor = labels,
+         b    = sprintf("%.3f", estimate),
+         SE   = sprintf("%.3f", std.error),
+         Beta = c("\u2014", sprintf("%.3f", tidy(m1_std)$estimate[-1])),
+         p    = fmt_p(p.value)) |>
+  select(Predictor, b, SE, Beta, p)
+
+fit <- glance(m1)
+fit_line <- sprintf("n = %d   |   R\u00b2 = %.3f   |   Adj. R\u00b2 = %.3f   |   F(%d, %d) = %.2f, p < .001",
+                    nobs(m1), fit$r.squared, fit$adj.r.squared,
+                    fit$df, fit$df.residual, fit$statistic)
+
+ft2 <- flextable(t2) |>
+  set_header_labels(Beta = "\u03b2") |>
+  theme_booktabs() |>
+  bold(part = "header") |>
+  bold(i = ~ p %in% c("<.001") | suppressWarnings(as.numeric(p)) < .05, j = "p") |>
+  align(j = 2:5, align = "center", part = "all") |>
+  fontsize(size = 12, part = "all") |>
+  add_footer_lines(c(
+    fit_line,
+    "Outcome: career NHL points per game. Reference groups: CHL, Forward.",
+    "\u03b2 = standardized coefficient. Bold p < .05."
+  )) |>
+  fontsize(size = 9, part = "footer") |>
+  autofit()
+
+ft2
+save_as_image(ft2, path = "../figures/Table2_Model1.png", res = 300)
+```
+
+# 8. Table 3: Model 2 Results (Model 2 Slide)
+
+**Purpose:** Formatted results table for the logistic model.
+
+- **b** = log-odds coefficient
+- **Odds Ratio** = e^b. Above 1 means higher odds of reaching 50 games; below 1 means lower odds.
+- **95% CI** = confidence interval for the odds ratio. If it includes 1, the effect isn't significant.
+- Footer reports n, McFadden pseudo-R² and AIC.
+- **Output:** `Table3_Model2.png`
+
+```{r table3}
+labels2 <- c("Intercept", "Draft-year PPG", "League: NCAA/NTDP", "League: NA Tier 2",
+             "League: Europe", "Position: Defense", "Draft round",
+             "Years since 2014 draft", "PPG \u00d7 NCAA/NTDP", "PPG \u00d7 NA Tier 2",
+             "PPG \u00d7 Europe")
+
+t3 <- tidy(m2) |>
+  mutate(Predictor = labels2,
+         b      = sprintf("%.3f", estimate),
+         SE     = sprintf("%.3f", std.error),
+         OR     = sprintf("%.2f", exp(estimate)),
+         CI     = sprintf("[%.2f, %.2f]", exp(estimate - 1.96 * std.error),
+                          exp(estimate + 1.96 * std.error)),
+         p      = fmt_p(p.value)) |>
+  select(Predictor, b, SE, OR, CI, p)
+
+# ---- Nagelkerke R² ---------------------------------------------------------------
+m2_null <- glm(reached_nhl ~ 1, family = binomial, data = logi)
+
+ll_full <- as.numeric(logLik(m2))
+ll_null <- as.numeric(logLik(m2_null))
+n       <- nobs(m2)
+
+cox_snell  <- 1 - exp((2 / n) * (ll_null - ll_full))
+nagelkerke <- cox_snell / (1 - exp((2 / n) * ll_null))
+
+fit_line2 <- sprintf("n = %s   |   Nagelkerke R\u00b2 = %.3f   |   AIC = %.1f",
+                     format(n, big.mark = ","), nagelkerke, AIC(m2))
+
+# ---- format + save ---------------------------------------------------------------
+ft3 <- flextable(t3) |>
+  set_header_labels(OR = "Odds Ratio", CI = "95% CI") |>
+  theme_booktabs() |>
+  bold(part = "header") |>
+  bold(i = ~ p %in% c("<.001") | suppressWarnings(as.numeric(p)) < .05, j = "p") |>
+  align(j = 2:6, align = "center", part = "all") |>
+  fontsize(size = 12, part = "all") |>
+  add_footer_lines(c(
+    fit_line2,
+    "Outcome: reached 50+ NHL games (1 = yes). Reference groups: CHL, Forward.",
+    "b = log-odds coefficient. Odds ratio = e^b. Bold p < .05."
+  )) |>
+  fontsize(size = 9, part = "footer") |>
+  autofit()
+
+ft3
+save_as_image(ft3, path = "../figures/Table3_Model2.png", res = 300)
+```
+
+# 9. Plot 1: Model 1 Interaction Plot (Visualizations Slide)
+
+**Purpose:** Show whether the draft-year PPG → NHL PPG relationship differs by league (interaction-plot choice element).
+
+- Faint points = actual players, colored by league
+- Lines = Model 1 predictions for a **forward drafted in the median round**
+- Each line spans only that league's observed draft-PPG range, so nothing is extrapolated.
+- **Parallel lines** = no interaction. **Different slopes** = the effect of scoring depends on league.
+- **Output:** `Plot1_Model1_Interaction.png`
+
+```{r plot1}
+league_cols <- c(CHL = "#E63946", NCAA_NTDP = "#1D6FA5", NA_Tier2 = "#F4A261", Europe = "#2A9D8F")
+league_labs <- c(CHL = "CHL", NCAA_NTDP = "NCAA/NTDP", NA_Tier2 = "NA Tier 2", Europe = "Europe")
+
+grid1 <- lin |>
+  group_by(league_group) |>
+  summarise(lo = min(draft_year_ppg), hi = max(draft_year_ppg), .groups = "drop") |>
+  rowwise() |>
+  reframe(league_group, draft_year_ppg = seq(lo, hi, length.out = 50)) |>
+  mutate(position = factor("F", levels = c("F", "D")),
+         round    = median(lin$round))
+
+grid1$pred <- predict(m1, newdata = grid1)
+
+p1 <- ggplot() +
+  geom_point(data = lin, aes(draft_year_ppg, nhl_ppg_clean, color = league_group),
+             alpha = 0.25, size = 1.2) +
+  geom_line(data = grid1, aes(draft_year_ppg, pred, color = league_group), linewidth = 1.3) +
+  scale_color_manual(values = league_cols, labels = league_labs, name = "League") +
+  labs(title = "Model 1: Draft-Year PPG \u00d7 League",
+       subtitle = "Predicted career NHL PPG (Forward, median round)",
+       x = "Draft-Year Points Per Game", y = "Career NHL Points Per Game") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+
+p1
+ggsave("../figures/Plot1_Model1_Interaction.png", p1, width = 5.5, height = 4.5, dpi = 300, bg = "white")
+```
+
+# 10. Plot 2: Model 2 Predicted Probability by Round (Visualizations Slide)
+
+**Purpose:** Show how a player's chance of reaching 50 NHL games changes with draft round.
+
+- Points = predicted probability for a **CHL forward with median draft-year PPG from the 2017 class**, a class that has had time to mature
+- Error bars = 95% confidence interval
+- **Output:** `Plot2_Model2_Round.png`
+
+```{r plot2}
+grid2 <- tibble(
+  round            = 1:7,
+  draft_year_ppg   = median(logi$draft_year_ppg),
+  league_group     = factor("CHL", levels = levels(logi$league_group)),
+  position         = factor("F", levels = c("F", "D")),
+  years_since_2014 = 3
+)
+
+pr <- predict(m2, newdata = grid2, type = "link", se.fit = TRUE)
+grid2 <- grid2 |>
+  mutate(prob = plogis(pr$fit),
+         lo   = plogis(pr$fit - 1.96 * pr$se.fit),
+         hi   = plogis(pr$fit + 1.96 * pr$se.fit))
+
+p2 <- ggplot(grid2, aes(round, prob)) +
+  geom_line(color = "#1D6FA5", linewidth = 1.2) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.15, color = "#1D6FA5") +
+  geom_point(color = "#1D6FA5", size = 3) +
+  scale_x_continuous(breaks = 1:7) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(title = "Model 2: P(Reaching 50 NHL Games)",
+       subtitle = "CHL forward, median draft PPG, 2017 class",
+       x = "Draft Round", y = "Predicted Probability") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+
+p2
+ggsave("../figures/Plot2_Model2_Round.png", p2, width = 5.5, height = 4.5, dpi = 300, bg = "white")
+```
+
+
+# 10b. Plot 2 (alternative): Model 2 Interaction Plot
+
+**Purpose:** Show how draft-year PPG relates to the probability of reaching 50 NHL games, separately for each league (RQ2).
+
+- Lines = predicted probability for a **forward drafted in the median round from the 2017 class**
+- Each line spans only that league's observed draft-PPG range, so nothing is extrapolated.
+- **Steeper line** = draft-year scoring matters more for reaching the NHL in that league.
+- **Output:** `Plot2_Model2_Interaction.png`
+
+```{r plot2-interaction}
+grid2b <- logi |>
+  group_by(league_group) |>
+  summarise(lo = min(draft_year_ppg), hi = max(draft_year_ppg), .groups = "drop") |>
+  rowwise() |>
+  reframe(league_group, draft_year_ppg = seq(lo, hi, length.out = 60)) |>
+  mutate(position         = factor("F", levels = c("F", "D")),
+         round            = median(logi$round),
+         years_since_2014 = 3)
+
+grid2b$prob <- predict(m2, newdata = grid2b, type = "response")
+
+p2b <- ggplot(grid2b, aes(draft_year_ppg, prob, color = league_group)) +
+  geom_line(linewidth = 1.3) +
+  scale_color_manual(values = league_cols, labels = league_labs, name = "League") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(title = "Model 2: Draft-Year PPG \u00d7 League",
+       subtitle = "P(reaching 50 NHL games)",
+       x = "Draft-Year Points Per Game", y = "Predicted Probability") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+
+p2b
+ggsave("../figures/Plot2_Model2_Interaction.png", p2b, width = 5.5, height = 4.5, dpi = 300, bg = "white")
+```
